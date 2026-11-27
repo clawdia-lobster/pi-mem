@@ -10,6 +10,27 @@ import { execFileSync } from "node:child_process";
 
 // --- Config ---
 
+/**
+ * How durable memory and daily logs reach the model. Every mode except `off`
+ * injects through the `before_agent_start` handler.
+ *
+ * - `system-lean` (default): one stable section in the cached system prompt;
+ *   daily logs are read on demand with memory_read(target='daily').
+ * - `system`: the same stable section, plus today's and yesterday's daily logs
+ *   as a fresh one-shot message on every turn.
+ * - `full`: the legacy frozen snapshot injected into the system prompt on every
+ *   turn (context files + MEMORY.md + today/yesterday logs).
+ * - `off`: inject nothing.
+ */
+export type ContextMode = "system" | "system-lean" | "full" | "off";
+
+/** Default context mode: the one with zero per-turn injection. */
+export const DEFAULT_CONTEXT_MODE: ContextMode = "system-lean";
+
+function isContextMode(value: unknown): value is ContextMode {
+	return value === "system" || value === "system-lean" || value === "full" || value === "off";
+}
+
 export interface MemoryConfig {
 	memoryDir: string;
 	memoryFile: string;
@@ -20,6 +41,7 @@ export interface MemoryConfig {
 	searchDirs: string[];
 	autocommit: boolean;
 	timezone: string;
+	contextMode: ContextMode;
 }
 
 export interface FileConfig {
@@ -27,6 +49,7 @@ export interface FileConfig {
 	contextFiles?: string[];
 	searchDirs?: string[];
 	autocommit?: boolean;
+	contextMode?: ContextMode;
 }
 
 export function loadConfigFile(memoryDir: string): FileConfig {
@@ -41,6 +64,7 @@ export function loadConfigFile(memoryDir: string): FileConfig {
 			if (Array.isArray(parsed.contextFiles)) result.contextFiles = parsed.contextFiles.filter((s: unknown) => typeof s === "string");
 			if (Array.isArray(parsed.searchDirs)) result.searchDirs = parsed.searchDirs.filter((s: unknown) => typeof s === "string");
 			if (typeof parsed.autocommit === "boolean") result.autocommit = parsed.autocommit;
+			if (isContextMode(parsed.contextMode)) result.contextMode = parsed.contextMode;
 			return result;
 		} catch (parseErr: any) {
 			console.warn(`Invalid JSON in ${configPath}: ${parseErr.message}`);
@@ -86,6 +110,10 @@ export function buildConfig(env: Record<string, string | undefined> = process.en
 		? (env.PI_AUTOCOMMIT === "1" || env.PI_AUTOCOMMIT === "true")
 		: (fileConfig.autocommit ?? false);
 	const timezone = normalizeTimeZone(env.PI_TIMEZONE ?? env.TZ ?? "UTC");
+	// An unknown value (mistyped env var or config file) falls back to the
+	// default rather than silently choosing a mode the user did not ask for.
+	const requestedContextMode = env.PI_MEMORY_CONTEXT_MODE ?? fileConfig.contextMode;
+	const contextMode: ContextMode = isContextMode(requestedContextMode) ? requestedContextMode : DEFAULT_CONTEXT_MODE;
 
 	return {
 		memoryDir,
@@ -97,6 +125,7 @@ export function buildConfig(env: Record<string, string | undefined> = process.en
 		searchDirs,
 		autocommit,
 		timezone,
+		contextMode,
 	};
 }
 
@@ -311,6 +340,75 @@ export function buildMemorySnapshot(config: MemoryConfig): string {
 	}
 
 	return sections.join("\n\n---\n\n");
+}
+
+// --- Context condensation ---
+
+/** ~3K tokens: the budget for the stable memory block in the cached system prompt. */
+export const MEMORY_BLOCK_MAX_TOKENS = 3000;
+export const MEMORY_BLOCK_MAX_CHARS = MEMORY_BLOCK_MAX_TOKENS * 4;
+
+export const MEMORY_READ_NUDGE =
+	"... (long-term memory continues; read the full file with memory_read(target='long_term') before answering about the user when the detail you need is not above.)";
+
+/**
+ * Condense MEMORY.md for the cached system prompt: the whole file when it fits,
+ * otherwise a hard cut at a line boundary with an ellipsis and a pointer to
+ * memory_read. The file is chronological and later entries supersede earlier
+ * ones, so the beginning is kept and the tail is what gets read on demand.
+ */
+export function condenseMemoryBody(body: string, maxChars: number = MEMORY_BLOCK_MAX_CHARS): string {
+	const trimmed = body.trim();
+	if (trimmed.length <= maxChars) return trimmed;
+	const budget = maxChars - MEMORY_READ_NUDGE.length - 2;
+	const cut = trimmed.lastIndexOf("\n", budget);
+	const kept = (cut > 0 ? trimmed.slice(0, cut) : trimmed.slice(0, budget)).trimEnd();
+	return `${kept}\n\n${MEMORY_READ_NUDGE}`;
+}
+
+/** Tight budget for the per-turn daily-log block in system mode. */
+export const DAILY_BLOCK_MAX_CHARS = 2000;
+export const DAILY_READ_NUDGE =
+	"... (earlier entries omitted; read a full day with memory_read(target='daily') and pass date='YYYY-MM-DD' for another day.)";
+
+/**
+ * Condense today's and yesterday's daily logs for the per-turn message in
+ * system mode: newest day first, and within a day the END is kept (the latest
+ * entries), cut at a line boundary. Hard cap of DAILY_BLOCK_MAX_CHARS with an
+ * ellipsis and a pointer to memory_read when anything was dropped.
+ */
+export function condenseDailyLogs(
+	dates: { today: string; yesterday: string },
+	logs: Record<string, string | undefined>,
+	maxChars: number = DAILY_BLOCK_MAX_CHARS,
+): string {
+	const days = [dates.today, dates.yesterday]
+		.map(date => ({ date, body: (logs[date] ?? "").trim() }))
+		.filter(d => d.body);
+	if (days.length === 0) return "";
+	const heading = (date: string) => `## Daily log ${date}`;
+	const full = days.map(d => `${heading(d.date)}\n${d.body}`).join("\n\n");
+	if (full.length <= maxChars) return full;
+
+	// Over budget: keep the tail of today first, then the tail of yesterday with
+	// whatever remains, always ending on whole lines.
+	let remaining = maxChars - DAILY_READ_NUDGE.length - 2;
+	const parts: string[] = [];
+	for (const d of days) {
+		const head = heading(d.date);
+		if (remaining <= head.length + 2) break;
+		const roomForBody = remaining - head.length - 1;
+		let body = d.body;
+		if (body.length > roomForBody) {
+			const start = body.length - roomForBody;
+			const nl = body.indexOf("\n", start);
+			body = nl === -1 ? "" : body.slice(nl + 1);
+			if (!body) break;
+		}
+		parts.push(`${head}\n${body}`);
+		remaining -= head.length + 1 + body.length + 2;
+	}
+	return `${parts.join("\n\n")}\n\n${DAILY_READ_NUDGE}`;
 }
 
 // --- Search ---

@@ -26,10 +26,10 @@ Memory files live under `~/.pi/agent/memory/` (override with `PI_MEMORY_DIR`):
 |------|---------|
 | `MEMORY.md` | Curated long-term memory (decisions, preferences, durable facts) |
 | `SCRATCHPAD.md` | Checklist of things to keep in mind / fix later |
-| `daily/YYYY-MM-DD.md` | Daily append-only log (today + yesterday loaded at session start) |
+| `daily/YYYY-MM-DD.md` | Daily append-only log (today and yesterday reach the model per the context mode below) |
 | `notes/*.md` | LLM-created files (lessons, self-review, reference material, etc.) |
 
-Identity and behavioral files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can also live in the memory directory and be injected into context via `PI_CONTEXT_FILES`.
+Identity and behavioral files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can also live in the memory directory and be injected via `PI_CONTEXT_FILES`. They are injected in `full` mode only: in `system` and `system-lean` the cached section carries `MEMORY.md` alone, and such files are reached with `memory_read(target='file')`.
 
 ## Tools
 
@@ -37,25 +37,55 @@ Identity and behavioral files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can 
 |------|-------------|
 | `memory_write` | Write to `long_term` (MEMORY.md), `daily` (today's log), or `note` (notes/filename). Supports `append` and `overwrite` modes. |
 | `memory_read` | Read MEMORY.md (`long_term`), SCRATCHPAD.md (`scratchpad`), daily logs (`daily`), notes (`note`), any root file (`file`), or list everything (`list`). |
-| `memory_search` | Search across all files — filenames and content. Case-insensitive. Multi-word queries are keyword searches (words in any order, ranked by match count, exact phrases first); single words match as substrings. |
+| `memory_search` | Search across all files: filenames and content. Case-insensitive, whole-word and stem-tolerant (`show` matches `shows` and `showed`, never `no` inside `know`). Stopwords are dropped when the query has a content word. Results are ranked by how rare each query word is in the archive, so one distinctive word outranks several common ones; a file whose name matches ranks above content-only hits. The scan is bounded in files, lines and query terms, so it stays fast on large archives. |
 | `scratchpad` | Manage a checklist: `add`, `done`, `undo`, `clear_done`, `list`. |
 
 ## Context Injection
 
-A memory snapshot is captured once at session start and injected identically into
-the system prompt on every turn. This keeps the prefix stable, preserving KV
-cache efficiency across the session. The snapshot includes:
+What reaches the model, and where, is set by `contextMode`:
+`PI_MEMORY_CONTEXT_MODE` in the environment, or `contextMode` in `.pi-mem.json`.
+Every mode injects from the `before_agent_start` handler,
+which fires exactly once per user turn.
+The `context` event is deliberately unused:
+it fires before every LLM call, including tool-result continuations,
+so anything appended there would repeat within a turn.
 
-- Files listed in `PI_CONTEXT_FILES` (e.g. `SOUL.md,AGENTS.md,HEARTBEAT.md`)
-- `MEMORY.md`
-- Today's and yesterday's daily logs
-`SCRATCHPAD.md` is **not** auto-injected — use `memory_read(target='scratchpad')`
-or the `scratchpad` tool. Files in `notes/` and older daily logs are also not
-injected — access them on-demand via `memory_search` and `memory_read`.
+### `system-lean` (default)
 
-Writes via `memory_write` and `scratchpad` land on disk immediately but do **not**
-affect the current session's injected context. New sessions receive an updated
-snapshot. This prevents mid-session context drift that can confuse the model.        
+One stable, condensed memory section in the cached system prompt:
+`MEMORY.md`, cut at a line boundary near 3K tokens with a pointer to
+`memory_read(target='long_term')`, plus the house instructions.
+Nothing is injected per turn, so a long session replays no extra context.
+Today's and yesterday's daily logs are read on demand with
+`memory_read(target='daily')`.
+
+### `system`
+
+The same cached section, plus today's and yesterday's daily logs
+as a fresh one-shot message on every turn.
+The two logs share a 2000-character budget that keeps the latest entries;
+a truncated log carries a pointer to `memory_read(target='daily')`.
+Choose this when the model must see today's activity without being asked.
+
+### `full`
+
+The legacy behaviour: a frozen snapshot captured at `session_start`
+(files in `PI_CONTEXT_FILES`, `MEMORY.md`, today's and yesterday's daily logs)
+appended to the system prompt, identically on every turn.
+Writes during a session appear only in the next session.
+
+### `off`
+
+Nothing is injected. The memory tools still work.
+
+`SCRATCHPAD.md` is never auto-injected in any mode:
+use `memory_read(target='scratchpad')` or the `scratchpad` tool.
+Files in `notes/` and older daily logs are not injected either:
+reach them with `memory_search` and `memory_read`.
+
+Hosts that build their own system prompt can read the cached section from
+`globalThis.__piMemSystemSection`, a live getter present in `system` and
+`system-lean` and `undefined` otherwise.
 
 ## Configuration
 
@@ -68,6 +98,7 @@ Place a `.pi-mem.json` in your memory directory (default `~/.pi/agent/memory/.pi
 ```json
 {
   "contextFiles": ["SOUL.md", "AGENTS.md"],
+  "contextMode": "system-lean",
   "autocommit": true
 }
 ```
@@ -80,8 +111,9 @@ Environment variables override `.pi-mem.json` values when set.
 |---------|---------|-------------|
 | `PI_MEMORY_DIR` | `~/.pi/agent/memory/` | Root directory for all memory files |
 | `PI_DAILY_DIR` | `$PI_MEMORY_DIR/daily/` | Directory for daily logs |
-| `PI_CONTEXT_FILES` | *(empty)* | Comma-separated list of extra files to inject into context (e.g. `SOUL.md,AGENTS.md,HEARTBEAT.md`) |
+| `PI_CONTEXT_FILES` | *(empty)* | Comma-separated list of extra files to inject in `full` mode (e.g. `SOUL.md,AGENTS.md,HEARTBEAT.md`). Ignored in the other modes. |
 | `PI_SEARCH_DIRS` | *(empty)* | Comma-separated list of subdirectories (relative to `PI_MEMORY_DIR`) to include in `memory_search`. Searched recursively one level deep. |
+| `PI_MEMORY_CONTEXT_MODE` | `system-lean` | How memory reaches the model: `system-lean`, `system`, `full` or `off`. See Context Injection. Unknown values fall back to `system-lean`. |
 | `PI_AUTOCOMMIT` | `false` | When `1` or `true`, auto-commit to git after every write |
 | `PI_TIMEZONE` | `TZ`, then `UTC` | IANA timezone used for daily log filenames and today/yesterday context windows. Invalid values fall back to `UTC`. |
 

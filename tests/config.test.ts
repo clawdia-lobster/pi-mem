@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as path from "node:path";
-import { buildConfig, resolveAgentDir, resolveHomeDir } from "../lib.ts";
+import { buildConfig, resolveAgentDir, resolveHomeDir, DEFAULT_CONTEXT_MODE } from "../lib.ts";
 import { makeTempDir, cleanup, writeFile } from "./helpers.ts";
 
 describe("buildConfig", () => {
@@ -161,5 +161,42 @@ describe("buildConfig", () => {
 	it("respects PI_CODING_AGENT_DIR for memory", () => {
 		const env = { HOME: "/home/x", PI_CODING_AGENT_DIR: "/custom/agent" };
 		assert.strictEqual(buildConfig(env).memoryDir, "/custom/agent/memory");
+	});
+});
+
+describe("buildConfig contextMode", () => {
+	it("defaults to system-lean, the mode with no per-turn injection", () => {
+		assert.strictEqual(DEFAULT_CONTEXT_MODE, "system-lean");
+		assert.strictEqual(buildConfig({ HOME: "/home/x" }).contextMode, "system-lean");
+	});
+
+	it("respects PI_MEMORY_CONTEXT_MODE", () => {
+		assert.strictEqual(buildConfig({ HOME: "/home/x", PI_MEMORY_CONTEXT_MODE: "system" }).contextMode, "system");
+		assert.strictEqual(buildConfig({ HOME: "/home/x", PI_MEMORY_CONTEXT_MODE: "full" }).contextMode, "full");
+		assert.strictEqual(buildConfig({ HOME: "/home/x", PI_MEMORY_CONTEXT_MODE: "off" }).contextMode, "off");
+	});
+
+	it("reads contextMode from .pi-mem.json", () => {
+		const memDir = makeTempDir();
+		writeFile(path.join(memDir, ".pi-mem.json"), JSON.stringify({ contextMode: "system" }));
+		const config = buildConfig({ HOME: "/home/x", PI_MEMORY_DIR: memDir });
+		assert.strictEqual(config.contextMode, "system");
+		cleanup(memDir);
+	});
+
+	it("lets PI_MEMORY_CONTEXT_MODE override .pi-mem.json", () => {
+		const memDir = makeTempDir();
+		writeFile(path.join(memDir, ".pi-mem.json"), JSON.stringify({ contextMode: "system" }));
+		const config = buildConfig({ HOME: "/home/x", PI_MEMORY_DIR: memDir, PI_MEMORY_CONTEXT_MODE: "off" });
+		assert.strictEqual(config.contextMode, "off");
+		cleanup(memDir);
+	});
+
+	it("falls back to the default for an unknown mode", () => {
+		const memDir = makeTempDir();
+		writeFile(path.join(memDir, ".pi-mem.json"), JSON.stringify({ contextMode: "bootstrap" }));
+		assert.strictEqual(buildConfig({ HOME: "/home/x", PI_MEMORY_DIR: memDir }).contextMode, "system-lean");
+		assert.strictEqual(buildConfig({ HOME: "/home/x", PI_MEMORY_CONTEXT_MODE: "snapshot" }).contextMode, "system-lean");
+		cleanup(memDir);
 	});
 });

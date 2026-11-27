@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import type { MemoryConfig } from "../lib.ts";
+import { DEFAULT_CONTEXT_MODE } from "../lib.ts";
 
 export function makeTempDir(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "pi-mem-test-"));
@@ -23,6 +24,7 @@ export function makeConfig(baseDir: string, overrides: Partial<MemoryConfig> = {
 		searchDirs: [],
 		autocommit: false,
 		timezone: "UTC",
+		contextMode: DEFAULT_CONTEXT_MODE,
 		...overrides,
 	};
 }
