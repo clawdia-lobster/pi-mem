@@ -414,7 +414,12 @@ export function condenseDailyLogs(
 		parts.push(part);
 		budget -= separatorCost + part.length;
 	}
-	if (parts.length === 0) return "";
+	if (parts.length === 0) {
+		// Nothing fit as whole lines (e.g. a single very long line with no later
+		// newline). Still hand the model the pointer so it knows the day exists
+		// and how to read it, as long as it fits.
+		return DAILY_READ_NUDGE.length + 2 <= maxChars ? DAILY_READ_NUDGE : "";
+	}
 	return `${parts.join("\n\n")}\n\n${DAILY_READ_NUDGE}`;
 }
 

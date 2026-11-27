@@ -343,8 +343,9 @@ describe("host with no systemPromptOptions (pre-sections runtime)", () => {
 
 		const result = await handler(handlers, "before_agent_start")(promptEvent(), {});
 
-		assert.strictEqual(result.systemPrompt, undefined);
-		assert.strictEqual(result.message, undefined);
+		// A sections-less host has no options to delete a section from: nothing
+		// left for the handler to do, so it returns undefined rather than a stub.
+		assert.strictEqual(result, undefined);
 	});
 });
 

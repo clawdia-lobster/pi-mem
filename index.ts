@@ -328,19 +328,20 @@ export default function (pi: ExtensionAPI) {
 		// The runtime lets handlers mutate the event's own options object, and
 		// other extensions write their fields on it (pi-subagents sets
 		// `selectedTools` and a `sections.active_subagents` entry). Reassigning a
-		// substitute would drop both, so always write through the event's object.
-		// A pre-sections host passes none at all: record that before creating one,
-		// so the same text can still reach the system prompt below.
+		// substitute would drop both, so always write through the event's object
+		// and return that same object. A pre-sections host passes no options at
+		// all: never fabricate one on the event (it cannot render it, and it would
+		// let the same text inject twice); such a host gets the text as a stable
+		// system-prompt suffix instead.
 		const hostOffersPromptOptions =
 			typeof (event as any).systemPromptOptions === "object" && (event as any).systemPromptOptions !== null;
-		let opts = (event as any).systemPromptOptions as PromptOptions | undefined;
-		if (!opts) {
-			opts = { sections: {} };
-			(event as any).systemPromptOptions = opts;
+		const opts = (event as any).systemPromptOptions as PromptOptions | undefined;
+		if (hostOffersPromptOptions && (typeof opts.sections !== "object" || opts.sections === null)) {
+			opts.sections = {};
 		}
-		if (typeof opts.sections !== "object" || opts.sections === null) opts.sections = {};
 
 		if (config.contextMode === "off") {
+			if (!hostOffersPromptOptions) return;
 			delete opts.sections[MEMORY_SECTION];
 			delete opts.sections[CONTEXT_FILES_SECTION];
 			return { systemPromptOptions: opts };
@@ -358,17 +359,18 @@ export default function (pi: ExtensionAPI) {
 
 		// system / system-lean: durable memory and the configured context files in
 		// two cached prompt sections. Both are rebuilt each turn but change only
-		// when their files change, so the prompt prefix stays byte-stable.
+		// when their files change, so the prompt prefix stays byte-stable. A host
+		// with no options object cannot render sections, so it gets the same text
+		// as one stable system-prompt suffix, concatenated rather than tagged.
 		const memorySection = buildMemorySection();
 		const contextFilesSection = buildContextFilesSection();
-		opts.sections[MEMORY_SECTION] = memorySection;
-		if (contextFilesSection) opts.sections[CONTEXT_FILES_SECTION] = contextFilesSection;
-		else delete opts.sections[CONTEXT_FILES_SECTION];
-
-		// A host with no options object cannot render sections, so hand it the same
-		// text as one stable system-prompt suffix, concatenated rather than tagged.
 		const result: BeforeAgentStartResult = hostOffersPromptOptions
-			? { systemPromptOptions: opts }
+			? (() => {
+					opts.sections[MEMORY_SECTION] = memorySection;
+					if (contextFilesSection) opts.sections[CONTEXT_FILES_SECTION] = contextFilesSection;
+					else delete opts.sections[CONTEXT_FILES_SECTION];
+					return { systemPromptOptions: opts };
+				})()
 			: { systemPrompt: `${event.systemPrompt}\n\n${[memorySection, contextFilesSection].filter(Boolean).join("\n\n")}` };
 
 		if (config.contextMode !== "system") return result;
