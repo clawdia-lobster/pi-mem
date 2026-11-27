@@ -125,7 +125,7 @@ Environment variables override `.pi-mem.json` values when set.
 | `PI_MEMORY_DIR` | `~/.pi/agent/memory/` | Root directory for all memory files |
 | `PI_DAILY_DIR` | `$PI_MEMORY_DIR/daily/` | Directory for daily logs |
 | `PI_CONTEXT_FILES` | *(empty)* | Comma-separated list of files to inject in their own cached section (e.g. `SOUL.md,AGENTS.md,HEARTBEAT.md`), and inside the `full` snapshot. Ignored in `off`. |
-| `PI_SEARCH_DIRS` | *(empty)* | Comma-separated list of subdirectories (relative to `PI_MEMORY_DIR`) to include in `memory_search`. Searched recursively one level deep. |
+| `PI_SEARCH_DIRS` | *(empty)* | Comma-separated list of **extra** subdirectories (relative to `PI_MEMORY_DIR`) to add to `memory_search`. The memory root, `daily/` and `notes/` are always searched; this list is additive, not a filter. Each listed directory is searched recursively one level deep. |
 | `PI_MEMORY_CONTEXT_MODE` | `system-lean` | How memory reaches the model: `system-lean`, `system`, `full` or `off`. See Context Injection. Unknown values fall back to `system-lean`. |
 | `PI_AUTOCOMMIT` | `false` | When `1` or `true`, auto-commit to git after every write |
 | `PI_TIMEZONE` | `TZ`, then `UTC` | IANA timezone used for daily log filenames and today/yesterday context windows. Invalid values fall back to `UTC`. |
