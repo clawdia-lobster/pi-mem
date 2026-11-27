@@ -15,11 +15,12 @@
  *   scratchpad    -- add/check/uncheck/clear items on the scratchpad checklist
  *
  * Context injection (config.contextMode, default "system-lean"):
- *   - system-lean: one stable, condensed memory section in the cached system
- *     prompt. Today's and yesterday's daily logs are NOT injected; the model
- *     reads them on demand with memory_read(target='daily').
- *   - system: the same stable section, plus today's and yesterday's daily logs
- *     as a fresh one-shot message on every turn.
+ *   - system-lean: two stable cached prompt sections, one for condensed
+ *     MEMORY.md plus the house rules, one for the configured context files
+ *     (config.contextFiles). Today's and yesterday's daily logs are NOT
+ *     injected; the model reads them on demand with memory_read(target='daily').
+ *   - system: the same two stable sections, plus today's and yesterday's daily
+ *     logs as a fresh one-shot message on every turn.
  *   - full: the legacy frozen snapshot (context files + MEMORY.md + today's and
  *     yesterday's daily logs) appended to the system prompt every turn.
  *   - off: nothing is injected.
@@ -28,6 +29,10 @@
  * once per user turn. The context event is deliberately NOT used: it fires
  * before every LLM call, including tool-result continuations, so per-turn text
  * appended there would repeat within a single turn.
+ *
+ * A host that offers no systemPromptOptions at all (a pre-sections runtime)
+ * cannot render sections, so system and system-lean append the same stable
+ * text to the system prompt instead.
  *
  * Dashboard widget:
  *   - Scratchpad open items, read fresh on each render
@@ -72,6 +77,11 @@ interface PromptOptions {
 	sections: Record<string, string>;
 }
 
+// Section keys this extension owns. Context files are a separate section from
+// the condensed memory so the memory budget does not touch them.
+const MEMORY_SECTION = "pi_mem_memory";
+const CONTEXT_FILES_SECTION = "pi_mem_context_files";
+
 interface BeforeAgentStartResult {
 	systemPrompt?: string;
 	systemPromptOptions?: PromptOptions;
@@ -81,6 +91,11 @@ interface BeforeAgentStartResult {
 // Memory snapshot cached for the session. Captured once at session_start and
 // used only by the legacy `full` mode, which appends it identically every turn.
 let sessionMemoryContext: string | null = null;
+
+// The condensed daily tail injected last turn, in `system` mode. The message
+// accumulates in session history, so a tail identical to the last one adds
+// nothing; compare against it and stay silent. Reset per session.
+let lastInjectedDailyTail: string | null = null;
 
 function isExpectedError(error: unknown): boolean {
 	if (typeof error !== 'object' || error === null) return false;
@@ -217,6 +232,25 @@ function buildMemorySection(): string {
 	return parts.join("\n\n");
 }
 
+/**
+ * Configured context files (config.contextFiles: identity and behaviour files
+ * such as SHARED.md or AGENTS.md) as one cached prompt section. Each file is
+ * `## <filename>` plus its content, in configured order, separated by blank
+ * lines -- the same shape buildMemorySnapshot uses. Missing and empty files are
+ * skipped. Built from disk each turn, but its text changes only when a file
+ * changes, so the section stays byte-identical and the prompt prefix cacheable.
+ * Returns "" when nothing is configured or nothing on disk is readable.
+ */
+function buildContextFilesSection(): string {
+	const sections: string[] = [];
+	for (const fileName of config.contextFiles) {
+		const content = readFileSafe(path.join(config.memoryDir, fileName));
+		if (!content?.trim()) continue;
+		sections.push(`## ${fileName}\n\n${content.trim()}`);
+	}
+	return sections.join("\n\n");
+}
+
 /** Today's and yesterday's daily logs, condensed for the per-turn message in system mode. */
 function buildDailyTail(): string {
 	const today = todayStr(config.timezone);
@@ -228,6 +262,18 @@ function buildDailyTail(): string {
 			[yesterday]: readFileSafe(dailyPath(config.dailyDir, yesterday)) ?? undefined,
 		},
 	);
+}
+
+/**
+ * The daily tail for this turn, or "" when it is unchanged since the last
+ * injected one. Skipping an unchanged tail keeps the session history from
+ * accumulating copies of the same text.
+ */
+function buildFreshDailyTail(): string {
+	const tail = buildDailyTail();
+	if (tail === lastInjectedDailyTail) return "";
+	lastInjectedDailyTail = tail || null;
+	return tail;
 }
 
 /** Legacy full mode: the frozen snapshot appended under the `## Memory` heading. */
@@ -253,7 +299,10 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		sessionMemoryContext = buildMemorySnapshot(config);
+		// The snapshot is only read by `full`; building it in the other modes
+		// would read every memory file for nothing.
+		sessionMemoryContext = config.contextMode === "full" ? buildMemorySnapshot(config) : null;
+		lastInjectedDailyTail = null;
 		await showDashboard(ctx);
 	});
 
@@ -276,21 +325,30 @@ export default function (pi: ExtensionAPI) {
 	//
 	// Which text, and where it goes, is config.contextMode (see the header).
 	pi.on("before_agent_start", async (event): Promise<BeforeAgentStartResult | undefined> => {
-		// `sections` is not guaranteed to exist on the options object a host
-		// passes in. Write through one object and return that same object, so a
-		// host reading the returned options sees the mutation.
+		// The runtime lets handlers mutate the event's own options object, and
+		// other extensions write their fields on it (pi-subagents sets
+		// `selectedTools` and a `sections.active_subagents` entry). Reassigning a
+		// substitute would drop both, so always write through the event's object.
+		// A pre-sections host passes none at all: record that before creating one,
+		// so the same text can still reach the system prompt below.
+		const hostOffersPromptOptions =
+			typeof (event as any).systemPromptOptions === "object" && (event as any).systemPromptOptions !== null;
 		let opts = (event as any).systemPromptOptions as PromptOptions | undefined;
-		if (!opts || typeof opts.sections !== "object" || opts.sections === null) {
+		if (!opts) {
 			opts = { sections: {} };
+			(event as any).systemPromptOptions = opts;
 		}
+		if (typeof opts.sections !== "object" || opts.sections === null) opts.sections = {};
 
 		if (config.contextMode === "off") {
-			delete opts.sections.pi_mem_memory;
+			delete opts.sections[MEMORY_SECTION];
+			delete opts.sections[CONTEXT_FILES_SECTION];
 			return { systemPromptOptions: opts };
 		}
 
 		// full: the legacy frozen snapshot, captured once at session_start and
-		// appended identically to the system prompt on every turn.
+		// appended identically to the system prompt on every turn. Context files
+		// are already inside it, so no section is written.
 		if (config.contextMode === "full") {
 			if (!sessionMemoryContext) return;
 			return {
@@ -298,18 +356,29 @@ export default function (pi: ExtensionAPI) {
 			};
 		}
 
-		// system / system-lean: durable memory in a cached prompt section.
-		opts.sections.pi_mem_memory = buildMemorySection();
-		if (config.contextMode !== "system") {
-			return { systemPromptOptions: opts };
-		}
+		// system / system-lean: durable memory and the configured context files in
+		// two cached prompt sections. Both are rebuilt each turn but change only
+		// when their files change, so the prompt prefix stays byte-stable.
+		const memorySection = buildMemorySection();
+		const contextFilesSection = buildContextFilesSection();
+		opts.sections[MEMORY_SECTION] = memorySection;
+		if (contextFilesSection) opts.sections[CONTEXT_FILES_SECTION] = contextFilesSection;
+		else delete opts.sections[CONTEXT_FILES_SECTION];
+
+		// A host with no options object cannot render sections, so hand it the same
+		// text as one stable system-prompt suffix, concatenated rather than tagged.
+		const result: BeforeAgentStartResult = hostOffersPromptOptions
+			? { systemPromptOptions: opts }
+			: { systemPrompt: `${event.systemPrompt}\n\n${[memorySection, contextFilesSection].filter(Boolean).join("\n\n")}` };
+
+		if (config.contextMode !== "system") return result;
 
 		// system also carries today's and yesterday's daily logs as one fresh
 		// message, so a log written mid-session is visible on the next turn.
-		const dailyTail = buildDailyTail();
-		if (!dailyTail) return { systemPromptOptions: opts };
+		const dailyTail = buildFreshDailyTail();
+		if (!dailyTail) return result;
 		return {
-			systemPromptOptions: opts,
+			...result,
 			message: {
 				customType: "pi-mem-injected",
 				content: `<pi-mem-injected>\n${dailyTail}\n</pi-mem-injected>`,
@@ -591,7 +660,7 @@ export default function (pi: ExtensionAPI) {
 			"Search across all memory files (MEMORY.md, SCRATCHPAD.md, daily logs, notes/, and any other .md files).",
 			"Matches filenames and file contents. Case-insensitive, whole-word and stem-tolerant: 'show' matches 'shows' and 'showed', never 'no' inside 'know'. Stopwords are ignored when the query has a content word.",
 			"Results are ranked by how rare each query word is in the archive, so one distinctive word outranks several common ones; a file whose name matches ranks above content-only hits. The scan is bounded (file, line and term budgets), so it stays fast on large archives.",
-			"Use distinctive keywords (e.g. 'costume exhibit'), not long sentences. Returns matching files and lines with paths.",
+			"Use distinctive keywords (e.g. 'costume exhibit'), not long sentences. One-character and punctuation-only queries (e.g. '3', 'R', 'c++') return nothing: every query word needs at least two letters or digits. Returns matching files and lines with paths.",
 		].join("\n"),
 		parameters: Type.Object({
 			query: Type.String({ description: "Search query: keywords in any order, case-insensitive" }),

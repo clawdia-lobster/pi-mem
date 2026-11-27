@@ -391,13 +391,18 @@ export function condenseDailyLogs(
 	if (full.length <= maxChars) return full;
 
 	// Over budget: keep the tail of today first, then the tail of yesterday with
-	// whatever remains, always ending on whole lines.
-	let remaining = maxChars - DAILY_READ_NUDGE.length - 2;
+	// whatever remains, always ending on whole lines. `budget` carries every
+	// character the result can use: each part costs its own length plus the blank
+	// line that follows it, and the nudge costs its length plus the blank line
+	// before it. Spending from one running total keeps the result within maxChars
+	// by construction rather than by matching a subtraction against a join.
+	let budget = maxChars - DAILY_READ_NUDGE.length - 2;
 	const parts: string[] = [];
 	for (const d of days) {
 		const head = heading(d.date);
-		if (remaining <= head.length + 2) break;
-		const roomForBody = remaining - head.length - 1;
+		const separatorCost = parts.length > 0 ? 2 : 0;
+		const roomForBody = budget - separatorCost - head.length - 1;
+		if (roomForBody < 1) break;
 		let body = d.body;
 		if (body.length > roomForBody) {
 			const start = body.length - roomForBody;
@@ -405,9 +410,11 @@ export function condenseDailyLogs(
 			body = nl === -1 ? "" : body.slice(nl + 1);
 			if (!body) break;
 		}
-		parts.push(`${head}\n${body}`);
-		remaining -= head.length + 1 + body.length + 2;
+		const part = `${head}\n${body}`;
+		parts.push(part);
+		budget -= separatorCost + part.length;
 	}
+	if (parts.length === 0) return "";
 	return `${parts.join("\n\n")}\n\n${DAILY_READ_NUDGE}`;
 }
 
@@ -451,7 +458,7 @@ const SEARCH_SENTENCE_GLUE = new Set([
 // mask is also a 32-bit integer, so term 33 would alias onto term 1.
 export const SEARCH_MAX_QUERY_TERMS = 32;
 
-/** searchMemory reads at most this many files per call; recent catchup days come first. */
+/** searchMemory reads at most this many files per call; newer daily logs are read first. */
 export const SEARCH_MAX_FILES_READ = 400;
 /** searchMemory returns at most this many filename matches. */
 export const SEARCH_MAX_FILE_MATCHES = 50;
@@ -571,10 +578,13 @@ export function searchMemory(config: MemoryConfig, query: string, maxResults: nu
 		}
 	}
 
-	function searchDir(dir: string, prefix: string) {
+	function searchDir(dir: string, prefix: string, newestFirst = false) {
 		if (budgetExhausted) return;
 		try {
-			const files = fs.readdirSync(dir).filter(f => f.endsWith(".md")).sort();
+			const names = fs.readdirSync(dir).filter(f => f.endsWith(".md")).sort();
+			// The daily directory names files by date, so newest first keeps the
+			// useful days inside the read budget once the archive outgrows it.
+			const files = newestFirst ? names.reverse() : names;
 			for (const f of files) {
 				if (budgetExhausted) return;
 				searchFile(path.join(dir, f), prefix ? `${prefix}/${f}` : f);
@@ -583,12 +593,12 @@ export function searchMemory(config: MemoryConfig, query: string, maxResults: nu
 	}
 
 	searchDir(config.memoryDir, "");
-	searchDir(config.dailyDir, "daily");
+	searchDir(config.dailyDir, "daily", true);
 	searchDir(config.notesDir, "notes");
 
 	// Search extra dirs configured via PI_SEARCH_DIRS. Newest subdirectory first:
-	// catchup names subfolders by date, and recent days are the useful ones when
-	// the read budget runs out.
+	// date-named folders are the usual layout for archived notes, and recent days
+	// are the useful ones when the read budget runs out.
 	for (const dirName of config.searchDirs) {
 		if (budgetExhausted) break;
 		const dirPath = path.join(config.memoryDir, dirName);

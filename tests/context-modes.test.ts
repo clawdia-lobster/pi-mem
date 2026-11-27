@@ -7,8 +7,9 @@ import { DAILY_BLOCK_MAX_CHARS, MEMORY_BLOCK_MAX_CHARS, todayStr, yesterdayStr }
 
 /**
  * Context modes are implemented entirely in the before_agent_start handler:
- *   system-lean (default) - stable cached section only, daily logs on demand
- *   system                - stable cached section + a fresh one-shot daily tail
+ *   system-lean (default) - two stable cached sections (memory, context files),
+ *                           daily logs on demand
+ *   system                - the same sections + a fresh one-shot daily tail
  *   full                  - the legacy frozen snapshot in the system prompt
  *   off                   - nothing
  * Each case loads index.ts with its own memory dir, because the extension reads
@@ -118,15 +119,18 @@ describe("context mode: system-lean (default)", () => {
 		);
 	});
 
-	it("creates the section when the host passes no sections (regression: swallowed TypeError)", async () => {
+	it("creates the section on the event's own options object when the host passes none", async () => {
 		seedMemory();
 		const handlers = await loadExtension();
 		const event: any = { type: "before_agent_start", messageType: "user", prompt: "hi", systemPrompt: "BASE", systemPromptOptions: {} };
+		const options = event.systemPromptOptions;
 
 		let result: any;
 		assert.doesNotThrow(() => { result = handler(handlers, "before_agent_start")(event, {}); });
 		result = await result;
-		assert.ok(result.systemPromptOptions.sections.pi_mem_memory.includes("Northwind Labs"), "section written through the returned options");
+		assert.strictEqual(event.systemPromptOptions, options, "the event's options object is mutated, not replaced");
+		assert.strictEqual(result.systemPromptOptions, options, "the same object comes back");
+		assert.ok(event.systemPromptOptions.sections.pi_mem_memory.includes("Northwind Labs"), "section written through the event's own options");
 	});
 
 	it("still carries the house rules when MEMORY.md is absent", async () => {
@@ -181,6 +185,36 @@ describe("context mode: system", () => {
 		assert.ok(injectedTail(second.message).includes("Written mid-session"), "fresh tail, not a session snapshot");
 	});
 
+	it("skips the message when the condensed tail is unchanged since the last turn", async () => {
+		writeConfig({ contextMode: "system" });
+		seedMemory();
+		writeDaily(TODAY, "- First entry.\n");
+		const handlers = await loadExtension();
+		const h = handler(handlers, "before_agent_start");
+
+		const first = await h(startEvent(), {});
+		assert.ok(first.message, "the first turn injects the tail");
+		const second = await h(startEvent(), {});
+		assert.strictEqual(second.message, undefined, "an identical tail is not repeated into the history");
+
+		fs.appendFileSync(path.join(tmpDir, "daily", `${TODAY}.md`), "- Second entry.\n");
+		const third = await h(startEvent(), {});
+		assert.ok(third.message, "a changed tail is injected again");
+	});
+
+	it("resets the unchanged-tail suppression on session_start", async () => {
+		writeConfig({ contextMode: "system" });
+		seedMemory();
+		writeDaily(TODAY, "- First entry.\n");
+		const handlers = await loadExtension();
+		const h = handler(handlers, "before_agent_start");
+		await h(startEvent(), {});
+
+		await handler(handlers, "session_start")({}, { hasUI: false });
+		const afterRestart = await h(startEvent(), {});
+		assert.ok(afterRestart.message, "a new session injects the tail even though the log is unchanged");
+	});
+
 	it("caps the tail at 2000 chars, keeps the latest entries and points at memory_read", async () => {
 		writeConfig({ contextMode: "system" });
 		seedMemory();
@@ -209,6 +243,111 @@ describe("context mode: system", () => {
 	});
 });
 
+describe("context files (system and system-lean)", () => {
+	function seedContextFiles(): void {
+		fs.writeFileSync(path.join(tmpDir, "SOUL.md"), "Soul content.\n", "utf-8");
+		fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "Agent rules.\n", "utf-8");
+	}
+
+	it("puts each configured context file in its own cached section, in configured order", async () => {
+		writeConfig({ contextFiles: ["SOUL.md", "AGENTS.md"] });
+		seedMemory();
+		seedContextFiles();
+		const handlers = await loadExtension();
+
+		const event = startEvent();
+		await handler(handlers, "before_agent_start")(event, {});
+
+		assert.strictEqual(
+			event.systemPromptOptions.sections.pi_mem_context_files,
+			"## SOUL.md\n\nSoul content.\n\n## AGENTS.md\n\nAgent rules.",
+			"one `## <filename>` block per file, matching the snapshot's shape",
+		);
+		assert.ok(
+			!event.systemPromptOptions.sections.pi_mem_memory.includes("Soul content"),
+			"context files are a separate section, not charged to the memory budget",
+		);
+	});
+
+	it("keeps the context-file section byte-identical across turns", async () => {
+		writeConfig({ contextFiles: ["SOUL.md"] });
+		seedMemory();
+		seedContextFiles();
+		const handlers = await loadExtension();
+		const h = handler(handlers, "before_agent_start");
+
+		const first = startEvent();
+		await h(first, {});
+		writeDaily(TODAY, "- Something happened mid-session.\n");
+		const second = startEvent();
+		await h(second, {});
+
+		assert.strictEqual(
+			second.systemPromptOptions.sections.pi_mem_context_files,
+			first.systemPromptOptions.sections.pi_mem_context_files,
+			"a stable section keeps the prompt prefix cacheable",
+		);
+		assert.ok(!second.systemPromptOptions.sections.pi_mem_context_files.includes("mid-session"), "no daily log in the section");
+	});
+
+	it("skips missing and empty files, and drops the section when none remain", async () => {
+		writeConfig({ contextFiles: ["MISSING.md", "EMPTY.md"] });
+		seedMemory();
+		fs.writeFileSync(path.join(tmpDir, "EMPTY.md"), "   \n \n", "utf-8");
+		const handlers = await loadExtension();
+
+		const event = startEvent({ pi_mem_context_files: "stale section from an earlier turn" });
+		await handler(handlers, "before_agent_start")(event, {});
+
+		assert.strictEqual(event.systemPromptOptions.sections.pi_mem_context_files, undefined, "no empty section, no stale one");
+		assert.ok(event.systemPromptOptions.sections.pi_mem_memory.includes("Northwind Labs"), "the memory section is unaffected");
+	});
+});
+
+describe("host with no systemPromptOptions (pre-sections runtime)", () => {
+	function promptEvent(): any {
+		return { type: "before_agent_start", messageType: "user", prompt: "hi", systemPrompt: "BASE PROMPT" };
+	}
+
+	it("appends the memory text and the context files to the system prompt", async () => {
+		writeConfig({ contextFiles: ["SOUL.md"] });
+		seedMemory();
+		fs.writeFileSync(path.join(tmpDir, "SOUL.md"), "Soul content.", "utf-8");
+		const handlers = await loadExtension();
+
+		const result = await handler(handlers, "before_agent_start")(promptEvent(), {});
+
+		assert.ok(result.systemPrompt.startsWith("BASE PROMPT\n\n"), "appended to the prompt it was given");
+		assert.ok(result.systemPrompt.includes("Northwind Labs"), "condensed MEMORY.md present");
+		assert.ok(result.systemPrompt.includes("- Decisions, preferences, and durable facts -> MEMORY.md"), "house rules present");
+		assert.ok(result.systemPrompt.includes("## SOUL.md\n\nSoul content."), "context files present");
+		assert.strictEqual(result.systemPromptOptions, undefined, "no options to hand back on a sections-less host");
+	});
+
+	it("still injects the per-turn daily tail in system mode", async () => {
+		writeConfig({ contextMode: "system" });
+		seedMemory();
+		writeDaily(TODAY, "- Booked the dentist for Thursday.\n");
+		const handlers = await loadExtension();
+
+		const result = await handler(handlers, "before_agent_start")(promptEvent(), {});
+
+		assert.ok(result.systemPrompt.includes("Northwind Labs"));
+		assert.ok(injectedTail(result.message).includes("dentist"), "the daily tail survives the fallback");
+	});
+
+	it("injects nothing in off mode", async () => {
+		writeConfig({ contextMode: "off" });
+		seedMemory();
+		const handlers = await loadExtension();
+
+		const result = await handler(handlers, "before_agent_start")(promptEvent(), {});
+
+		assert.strictEqual(result.systemPrompt, undefined);
+		assert.strictEqual(result.message, undefined);
+	});
+});
+
 describe("context mode: full (legacy frozen snapshot)", () => {
 	it("reproduces the snapshot shape and keeps it identical after a mid-session write", async () => {
 		writeConfig({ contextMode: "full", contextFiles: ["SOUL.md"] });
@@ -222,7 +361,9 @@ describe("context mode: full (legacy frozen snapshot)", () => {
 
 		const first = await h(startEvent(), {});
 		assert.ok(first.systemPrompt.startsWith("BASE PROMPT\n\n## Memory\n"), "appended under the ## Memory heading");
-		assert.strictEqual((first.systemPrompt.match(/# Memory/g) ?? []).length, 1, "a single Memory header");
+		const snapshotPart = first.systemPrompt.slice(first.systemPrompt.indexOf("\n\n## Memory\n"));
+		assert.ok(!/\n# Memory\n/.test(snapshotPart), "the snapshot carries no body-level # Memory heading");
+		assert.ok(!first.systemPrompt.startsWith("# Memory"), "the prompt does not begin with a second Memory heading");
 		for (const expected of ["## SOUL.md", "## MEMORY.md (long-term)", `## Daily log: ${TODAY} (today)`, `## Daily log: ${YESTERDAY} (yesterday)`, "### Daily Log Rule"]) {
 			assert.ok(first.systemPrompt.includes(expected), `missing ${expected}`);
 		}
@@ -237,15 +378,19 @@ describe("context mode: full (legacy frozen snapshot)", () => {
 });
 
 describe("context mode: off", () => {
-	it("injects nothing and drops a stale section", async () => {
+	it("injects nothing and drops stale sections", async () => {
 		writeConfig({ contextMode: "off" });
 		seedMemory();
 		writeDaily(TODAY, "- Today's entry.\n");
 		const handlers = await loadExtension();
 
-		const event = startEvent({ pi_mem_memory: "stale section from an earlier turn" });
+		const event = startEvent({
+			pi_mem_memory: "stale section from an earlier turn",
+			pi_mem_context_files: "stale context files from an earlier turn",
+		});
 		const result = await handler(handlers, "before_agent_start")(event, {});
 		assert.strictEqual(event.systemPromptOptions.sections.pi_mem_memory, undefined, "stale section removed");
+		assert.strictEqual(event.systemPromptOptions.sections.pi_mem_context_files, undefined, "stale context-file section removed");
 		assert.strictEqual(result.message, undefined);
 		assert.strictEqual(result.systemPrompt, undefined);
 		assert.strictEqual((globalThis as any).__piMemSystemSection, undefined, "no section published to hosts");

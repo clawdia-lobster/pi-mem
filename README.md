@@ -29,7 +29,7 @@ Memory files live under `~/.pi/agent/memory/` (override with `PI_MEMORY_DIR`):
 | `daily/YYYY-MM-DD.md` | Daily append-only log (today and yesterday reach the model per the context mode below) |
 | `notes/*.md` | LLM-created files (lessons, self-review, reference material, etc.) |
 
-Identity and behavioral files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can also live in the memory directory and be injected via `PI_CONTEXT_FILES`. They are injected in `full` mode only: in `system` and `system-lean` the cached section carries `MEMORY.md` alone, and such files are reached with `memory_read(target='file')`.
+Identity and behavioural files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can also live in the memory directory and be injected via `PI_CONTEXT_FILES`. Every mode except `off` injects them: in `system` and `system-lean` as their own cached section, in `full` inside the frozen snapshot.
 
 ## Tools
 
@@ -37,7 +37,7 @@ Identity and behavioral files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can 
 |------|-------------|
 | `memory_write` | Write to `long_term` (MEMORY.md), `daily` (today's log), or `note` (notes/filename). Supports `append` and `overwrite` modes. |
 | `memory_read` | Read MEMORY.md (`long_term`), SCRATCHPAD.md (`scratchpad`), daily logs (`daily`), notes (`note`), any root file (`file`), or list everything (`list`). |
-| `memory_search` | Search across all files: filenames and content. Case-insensitive, whole-word and stem-tolerant (`show` matches `shows` and `showed`, never `no` inside `know`). Stopwords are dropped when the query has a content word. Results are ranked by how rare each query word is in the archive, so one distinctive word outranks several common ones; a file whose name matches ranks above content-only hits. The scan is bounded in files, lines and query terms, so it stays fast on large archives. |
+| `memory_search` | Search across all files: filenames and content. Case-insensitive, whole-word and stem-tolerant (`show` matches `shows` and `showed`, never `no` inside `know`). Stopwords are dropped when the query has a content word. One-character and punctuation-only queries (e.g. `3`, `R`, `c++`) return nothing: every query word needs at least two letters or digits. Results are ranked by how rare each query word is in the archive, so one distinctive word outranks several common ones; a file whose name matches ranks above content-only hits. The scan is bounded in files, lines and query terms, so it stays fast on large archives. |
 | `scratchpad` | Manage a checklist: `add`, `done`, `undo`, `clear_done`, `list`. |
 
 ## Context Injection
@@ -52,19 +52,28 @@ so anything appended there would repeat within a turn.
 
 ### `system-lean` (default)
 
-One stable, condensed memory section in the cached system prompt:
-`MEMORY.md`, cut at a line boundary near 3K tokens with a pointer to
-`memory_read(target='long_term')`, plus the house instructions.
+Two stable sections in the cached system prompt.
+The first holds `MEMORY.md`, condensed to about 3K tokens for that file alone,
+plus the house instructions; an oversized file is cut at a line boundary with a
+pointer to `memory_read(target='long_term')`.
+The second holds each file in `PI_CONTEXT_FILES` under its own `## <filename>`
+heading, in configured order.
+Both are rebuilt on every turn but change only when their files change,
+so the prompt prefix stays cacheable.
 Nothing is injected per turn, so a long session replays no extra context.
 Today's and yesterday's daily logs are read on demand with
 `memory_read(target='daily')`.
 
 ### `system`
 
-The same cached section, plus today's and yesterday's daily logs
+The same two cached sections, plus today's and yesterday's daily logs
 as a fresh one-shot message on every turn.
 The two logs share a 2000-character budget that keeps the latest entries;
 a truncated log carries a pointer to `memory_read(target='daily')`.
+The message is skipped when the condensed tail is identical to the one
+injected on the previous turn, so an idle log adds no repeated text.
+An active log still adds one message per turn to the session history:
+the budget bounds each tail, not the session.
 Choose this when the model must see today's activity without being asked.
 
 ### `full`
@@ -83,9 +92,13 @@ use `memory_read(target='scratchpad')` or the `scratchpad` tool.
 Files in `notes/` and older daily logs are not injected either:
 reach them with `memory_search` and `memory_read`.
 
-Hosts that build their own system prompt can read the cached section from
+Hosts that build their own system prompt can read the cached memory section from
 `globalThis.__piMemSystemSection`, a live getter present in `system` and
 `system-lean` and `undefined` otherwise.
+A host that offers no `systemPromptOptions` at all -- a runtime older than
+prompt sections -- cannot render sections, so it gets the same text appended to
+its system prompt instead: condensed `MEMORY.md`, the house rules and the
+context-file section, concatenated.
 
 ## Configuration
 
@@ -111,7 +124,7 @@ Environment variables override `.pi-mem.json` values when set.
 |---------|---------|-------------|
 | `PI_MEMORY_DIR` | `~/.pi/agent/memory/` | Root directory for all memory files |
 | `PI_DAILY_DIR` | `$PI_MEMORY_DIR/daily/` | Directory for daily logs |
-| `PI_CONTEXT_FILES` | *(empty)* | Comma-separated list of extra files to inject in `full` mode (e.g. `SOUL.md,AGENTS.md,HEARTBEAT.md`). Ignored in the other modes. |
+| `PI_CONTEXT_FILES` | *(empty)* | Comma-separated list of files to inject in their own cached section (e.g. `SOUL.md,AGENTS.md,HEARTBEAT.md`), and inside the `full` snapshot. Ignored in `off`. |
 | `PI_SEARCH_DIRS` | *(empty)* | Comma-separated list of subdirectories (relative to `PI_MEMORY_DIR`) to include in `memory_search`. Searched recursively one level deep. |
 | `PI_MEMORY_CONTEXT_MODE` | `system-lean` | How memory reaches the model: `system-lean`, `system`, `full` or `off`. See Context Injection. Unknown values fall back to `system-lean`. |
 | `PI_AUTOCOMMIT` | `false` | When `1` or `true`, auto-commit to git after every write |
@@ -132,6 +145,11 @@ items. Collapsed state shows the count; expanded state lists the items.
 ```bash
 pi install git:github.com/jo-inc/pi-mem
 ```
+
+The extension targets the `@earendil-works/pi-coding-agent` runtime, declared as a
+peer dependency alongside the `@mariozechner/*` packages it imports types and
+helpers from. The runtime peer is optional: the host supplies it, so installing
+pi-mem never pulls a second copy.
 
 ## License
 

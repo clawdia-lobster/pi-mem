@@ -2,12 +2,33 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { searchMemory, ensureDirs, SEARCH_MAX_QUERY_TERMS, SEARCH_MAX_FILE_MATCHES } from "../lib.ts";
+import { searchMemory, ensureDirs, SEARCH_MAX_QUERY_TERMS, SEARCH_MAX_FILE_MATCHES, SEARCH_MAX_FILES_READ } from "../lib.ts";
 import { makeTempDir, cleanup, makeConfig } from "./helpers.ts";
 
 let tmpDir: string;
 beforeEach(() => { tmpDir = makeTempDir(); });
 afterEach(() => { cleanup(tmpDir); });
+
+describe("searchMemory reads the daily directory newest first", () => {
+	it("keeps the newest daily logs inside the file budget", () => {
+		const config = makeConfig(tmpDir);
+		ensureDirs(config);
+		// One day past the read budget: reading oldest first would drop the newest
+		// log, which is the one a question about recent activity needs.
+		const count = SEARCH_MAX_FILES_READ + 1;
+		const dateOf = (i: number) => new Date(Date.UTC(2024, 0, 1 + i)).toISOString().slice(0, 10);
+		for (let i = 0; i < count; i++) {
+			const marker = i === 0 ? "oldestmarker" : i === count - 1 ? "newestmarker" : `day${i}`;
+			fs.writeFileSync(path.join(config.dailyDir, `${dateOf(i)}.md`), `- ${marker} entry\n`);
+		}
+
+		const result = searchMemory(config, "oldestmarker newestmarker", 10);
+		const files = result.lineResults.map(r => r.file);
+
+		assert.ok(files.includes(`daily/${dateOf(count - 1)}.md`), "the newest daily log is read");
+		assert.ok(!files.includes(`daily/${dateOf(0)}.md`), "the oldest daily log falls outside the budget");
+	});
+});
 
 /**
  * 2026-11-01 canary on a production machine: bootstrap recall ran searchMemory
