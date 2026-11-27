@@ -182,7 +182,7 @@ describe("searchMemory", () => {
 	});
 });
 
-describe("searchMemory multi-word (keyword) queries", () => {
+describe("searchMemory keyword queries", () => {
 	it("matches keywords in any order", () => {
 		const config = makeConfig(tmpDir);
 		ensureDirs(config);
@@ -210,15 +210,6 @@ describe("searchMemory multi-word (keyword) queries", () => {
 		assert.strictEqual(result.lineResults[0].line, 2);
 	});
 
-	it("ranks exact-phrase matches above scattered keyword matches", () => {
-		const config = makeConfig(tmpDir);
-		ensureDirs(config);
-		fs.writeFileSync(config.memoryFile, "costume at the gallery\nwearing a costume gallery badge", "utf-8");
-		const result = searchMemory(config, "costume gallery");
-		assert.strictEqual(result.lineResults.length, 2);
-		assert.strictEqual(result.lineResults[0].line, 2);
-	});
-
 	it("returns empty results when no keyword matches", () => {
 		const config = makeConfig(tmpDir);
 		ensureDirs(config);
@@ -241,21 +232,20 @@ describe("searchMemory multi-word (keyword) queries", () => {
 		}
 	});
 
-	it("matches filenames only when all keywords match", () => {
-		const config = makeConfig(tmpDir);
-		ensureDirs(config);
-		writeFile(`${config.dailyDir}/2026-02-18.md`, "some content");
-		const allTerms = searchMemory(config, "2026-02-18 daily");
-		assert.ok(allTerms.fileMatches.includes("daily/2026-02-18.md"));
-		const missingTerm = searchMemory(config, "2026-02-18 nonexistentword");
-		assert.strictEqual(missingTerm.fileMatches.length, 0);
-	});
-
 	it("collapses repeated identical keywords to a single term", () => {
 		const config = makeConfig(tmpDir);
 		ensureDirs(config);
 		fs.writeFileSync(config.memoryFile, "suit of armour", "utf-8");
 		const result = searchMemory(config, "suit suit");
 		assert.strictEqual(result.lineResults.length, 1);
+	});
+
+	it("folds simple plurals so a singular query matches a plural line", () => {
+		const config = makeConfig(tmpDir);
+		ensureDirs(config);
+		fs.writeFileSync(config.memoryFile, "two recordings of the talk\nunrelated line", "utf-8");
+		const result = searchMemory(config, "recording");
+		assert.strictEqual(result.lineResults.length, 1);
+		assert.strictEqual(result.lineResults[0].line, 1);
 	});
 });

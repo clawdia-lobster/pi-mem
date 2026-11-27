@@ -315,55 +315,170 @@ export function buildMemorySnapshot(config: MemoryConfig): string {
 
 // --- Search ---
 
+const SEARCH_STOPWORDS = new Set([
+	"a", "an", "the", "of", "to", "for", "and", "or", "in", "on", "at", "is",
+	"are", "be", "was", "were", "with", "how", "what", "why", "when", "where",
+	"do", "does", "did", "we", "i", "you", "it", "its", "this", "that", "these",
+	"those", "as", "by", "from", "into", "about", "can", "could", "should",
+	"would", "will", "has", "have", "had", "our", "my", "your",
+	// Function words and request-speak that carry no memory signal. Left in,
+	// they substring-matched across every daily log and buried real hits
+	// (2026-11-01: "no", "only", "which", "want", "name", "tools", "memory").
+	"no", "not", "yes", "only", "just", "which", "who", "whom", "whose", "want",
+	"wanted", "need", "needed", "like", "liked", "name", "names", "couple",
+	"few", "some", "any", "all", "one", "two", "me", "him", "her", "them", "us",
+	"so", "if", "then", "than", "but", "also", "very", "more", "most", "much",
+	"many", "there", "here", "now", "please", "tell", "say", "know", "think",
+	"remember", "recall", "memory", "tools", "tool", "use", "using", "without",
+	"quick", "check", "answer", "question", "asked", "ask", "exactly",
+]);
+
+// Words that never mean anything on their own, even in a bare query: a query
+// made only of these carries no signal and retrieves nothing.
+const SEARCH_SENTENCE_GLUE = new Set([
+	"a", "an", "the", "of", "to", "for", "and", "or", "in", "on", "at", "is",
+	"are", "be", "was", "were", "with", "how", "what", "why", "when", "where",
+	"do", "does", "did", "we", "i", "you", "it", "its", "this", "that", "these",
+	"those", "as", "by", "from", "into", "about", "can", "could", "should",
+	"would", "will", "has", "have", "had", "our", "my", "your", "so", "if",
+	"then", "than", "but", "also", "very", "too", "same", "here", "there",
+	"right", "ok", "okay", "cool", "yes", "yeah", "yep", "sure", "thanks",
+	"please", "me", "him", "her", "them", "us", "over", "just", "now",
+]);
+
+// Upper bound on distinct query terms. Each term is one regex run against
+// every line of up to SEARCH_MAX_FILES_READ files on the main thread, so a
+// query the size of a prompt (a 233k-character cron message was seen live on
+// 2026-11-01) blocked the event loop for over 40 minutes. The per-term match
+// mask is also a 32-bit integer, so term 33 would alias onto term 1.
+export const SEARCH_MAX_QUERY_TERMS = 32;
+
+/** searchMemory reads at most this many files per call; recent catchup days come first. */
+export const SEARCH_MAX_FILES_READ = 400;
+/** searchMemory returns at most this many filename matches. */
+export const SEARCH_MAX_FILE_MATCHES = 50;
+/** searchMemory keeps at most this many matching lines before ranking; bounds memory on huge archives. */
+export const SEARCH_MAX_CANDIDATE_LINES = 20000;
+/** When a file's name matches the query, its first N non-empty lines are kept as candidates too. */
+export const SEARCH_NAME_HIT_LEAD_LINES = 12;
+/** A term matching at least this share of candidate lines carries no signal on its own. */
+export const SEARCH_SIGNAL_MAX_SHARE = 0.5;
+/** Below this many candidate lines the share test is skipped (tiny archives). */
+export const SEARCH_SIGNAL_MIN_CANDIDATES = 40;
+
+function stemToken(tok: string): string {
+	// Fold simple plurals so "recording" ~ "recordings", "scope" ~ "scopes".
+	if (tok.length > 3 && tok.endsWith("s") && !tok.endsWith("ss")) return tok.slice(0, -1);
+	return tok;
+}
+
+function tokenizeQuery(query: string): string[] {
+	const words = query
+		.toLowerCase()
+		.replace(/[^a-z0-9\s]+/g, " ")
+		.split(/\s+/)
+		.filter(t => t.length >= 2);
+	// Drop stopwords only when a content word remains. A deliberate search for
+	// "no name" or "memory" means those words; in a sentence they are noise.
+	// Sentence glue ("same", "here", "right", "too") never counts as content,
+	// even in a bare query: it distinguishes nothing.
+	const content = words.filter(t => !SEARCH_STOPWORDS.has(t) && !SEARCH_SENTENCE_GLUE.has(t));
+	const kept = content.length > 0 ? content : words.filter(t => !SEARCH_SENTENCE_GLUE.has(t));
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const t of kept) {
+		const s = stemToken(t);
+		if (!seen.has(s)) { seen.add(s); out.push(s); }
+		if (out.length >= SEARCH_MAX_QUERY_TERMS) break;
+	}
+	return out;
+}
+
 export interface SearchResult {
 	fileMatches: string[];
 	lineResults: { file: string; line: number; text: string }[];
 }
 
-export function searchMemory(config: MemoryConfig, query: string, maxResults: number = 20): SearchResult {
-	const phrase = query.toLowerCase();
-	// Multi-word queries are keyword searches: a line matches if it contains
-	// ANY term (case-insensitive substring per term), ranked by distinct-term
-	// count, with exact-phrase matches first. Single-word queries keep plain
-	// substring semantics.
-	const terms = [...new Set(phrase.trim().split(/\s+/).filter(Boolean))];
-	const tokenized = terms.length > 1;
-	const needle = terms.length === 1 ? terms[0] : phrase;
+export interface SearchOptions {
+	/** Skip MEMORY.md and the configured context files: they are already in the prompt. */
+	excludeContextFiles?: boolean;
+}
 
+/**
+ * Keyword search: the query is split into words, each matched case-insensitively
+ * and independently. Lines are ranked by the rarity of the words they contain
+ * (ties broken by file order then line number), then the top `maxResults` are
+ * returned. A one-word query behaves like a whole-word match.
+ */
+export function searchMemory(config: MemoryConfig, query: string, maxResults: number = 20, options: SearchOptions = {}): SearchResult {
+	const tokens = tokenizeQuery(query);
 	const fileMatches: string[] = [];
-	const lineResults: { file: string; line: number; text: string }[] = [];
-	const scored: { file: string; line: number; text: string; score: number; seq: number }[] = [];
-	let seq = 0;
+	const fileMatchSet = new Set<string>();
+
+	// A query made only of stopwords or punctuation carries no signal: return
+	// nothing rather than whichever lines happen to share "same"/"here"/"right"
+	// (seen live, 2026-11-01). Callers that want substring behaviour for a bare
+	// single word still get it, since one real word is one token.
+	const terms = tokens;
+	if (terms.length === 0) return { fileMatches, lineResults: [] };
+	const excluded = new Set<string>(options.excludeContextFiles ? ["MEMORY.md", ...config.contextFiles] : []);
+	// Whole-word, stem-tolerant match: "show" matches "show"/"shows"/"showed",
+	// never "no" in "know" or "name" in "filename".
+	const matchers = terms.map(t => new RegExp(`(^|[^a-z0-9])${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[a-z]{0,3}(?=$|[^a-z0-9])`, "i"));
+
+	// Two passes over the same bounded file budget: count how many lines each
+	// term matches across the archive, then score lines by the rarity of the
+	// terms they hit. A line matching one rare term ("crime") outranks a line
+	// matching two common ones ("want", "show"). Lines from a file whose NAME
+	// matches get a boost: the person titled it for exactly this lookup.
+	type Hit = { file: string; line: number; text: string; mask: number; order: number; nameHit: boolean };
+	const candidates: Hit[] = [];
+	const termLineCounts = new Array<number>(terms.length).fill(0);
+	let fileOrder = 0;
+	let filesRead = 0;
+	let budgetExhausted = false;
 
 	function searchFile(filePath: string, displayName: string) {
-		const name = displayName.toLowerCase();
-		const nameMatch = tokenized ? terms.every(t => name.includes(t)) : name.includes(needle);
-		if (nameMatch && !fileMatches.includes(displayName)) {
+		if (budgetExhausted) return;
+		if (excluded.has(displayName)) return;
+		const order = fileOrder++;
+		const nameLower = displayName.toLowerCase().replace(/[-_./]+/g, " ");
+		const nameHit = matchers.some(m => m.test(nameLower));
+		if (nameHit && fileMatches.length < SEARCH_MAX_FILE_MATCHES && !fileMatchSet.has(displayName)) {
+			fileMatchSet.add(displayName);
 			fileMatches.push(displayName);
 		}
+		if (filesRead >= SEARCH_MAX_FILES_READ) { budgetExhausted = true; return; }
+		filesRead++;
 		const content = readFileSafe(filePath);
 		if (!content) return;
-		const lines = content.split("\n");
-		for (let i = 0; i < lines.length; i++) {
-			if (!tokenized && lineResults.length >= maxResults) break;
-			const hay = lines[i].toLowerCase();
-			if (tokenized) {
-				let matches = 0;
-				for (const t of terms) if (hay.includes(t)) matches++;
-				if (matches === 0) continue;
-				const score = hay.includes(phrase) ? terms.length + 1 : matches;
-				scored.push({ file: displayName, line: i + 1, text: lines[i].trimEnd(), score, seq: seq++ });
-			} else if (hay.includes(needle)) {
-				lineResults.push({ file: displayName, line: i + 1, text: lines[i].trimEnd() });
+		let lineNo = 0;
+		let from = 0;
+		while (from <= content.length) {
+			const nl = content.indexOf("\n", from);
+			const raw = nl === -1 ? content.slice(from) : content.slice(from, nl);
+			lineNo++;
+			let mask = 0;
+			for (let i = 0; i < matchers.length; i++) {
+				if (matchers[i].test(raw)) { mask |= 1 << i; termLineCounts[i]++; }
 			}
+			// A file whose NAME matched is about the query; keep its first lines
+			// of content as candidates even when a line repeats no query word, so
+			// the model sees what the note says, not just its heading.
+			if ((mask !== 0 || (nameHit && lineNo <= SEARCH_NAME_HIT_LEAD_LINES && raw.trim() !== "")) && candidates.length < SEARCH_MAX_CANDIDATE_LINES) {
+				candidates.push({ file: displayName, line: lineNo, text: raw.trimEnd(), mask, order, nameHit });
+			}
+			if (nl === -1) break;
+			from = nl + 1;
 		}
 	}
 
 	function searchDir(dir: string, prefix: string) {
+		if (budgetExhausted) return;
 		try {
 			const files = fs.readdirSync(dir).filter(f => f.endsWith(".md")).sort();
 			for (const f of files) {
-				if (!tokenized && lineResults.length >= maxResults) break;
+				if (budgetExhausted) return;
 				searchFile(path.join(dir, f), prefix ? `${prefix}/${f}` : f);
 			}
 		} catch {}
@@ -373,36 +488,58 @@ export function searchMemory(config: MemoryConfig, query: string, maxResults: nu
 	searchDir(config.dailyDir, "daily");
 	searchDir(config.notesDir, "notes");
 
-	// Search extra dirs configured via PI_SEARCH_DIRS
+	// Search extra dirs configured via PI_SEARCH_DIRS. Newest subdirectory first:
+	// catchup names subfolders by date, and recent days are the useful ones when
+	// the read budget runs out.
 	for (const dirName of config.searchDirs) {
-		if (!tokenized && lineResults.length >= maxResults) break;
+		if (budgetExhausted) break;
 		const dirPath = path.join(config.memoryDir, dirName);
 		try {
 			const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-			// Search .md files directly in the dir
 			const mdFiles = entries.filter(e => e.isFile() && e.name.endsWith(".md"));
 			for (const f of mdFiles) {
-				if (!tokenized && lineResults.length >= maxResults) break;
+				if (budgetExhausted) break;
 				searchFile(path.join(dirPath, f.name), `${dirName}/${f.name}`);
 			}
-			// Search one level of subdirectories (e.g. catchup/2026-04-20/*.md)
-			const subDirs = entries.filter(e => e.isDirectory());
+			const subDirs = entries.filter(e => e.isDirectory()).sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
 			for (const sub of subDirs) {
-				if (!tokenized && lineResults.length >= maxResults) break;
+				if (budgetExhausted) break;
 				searchDir(path.join(dirPath, sub.name), `${dirName}/${sub.name}`);
 			}
 		} catch {}
 	}
 
-	if (tokenized) {
-		// Rank: more distinct matched terms first; exact-phrase matches
-		// (score = terms.length + 1) outrank everything. Stable by scan order.
-		scored.sort((a, b) => b.score - a.score || a.seq - b.seq);
-		for (const r of scored.slice(0, maxResults)) {
-			lineResults.push({ file: r.file, line: r.line, text: r.text });
+	// Inverse-frequency weight per term; a term that matched everywhere is
+	// worth little, one that matched a handful of lines is worth a lot.
+	const total = Math.max(1, candidates.length);
+	const weights = termLineCounts.map(c => Math.log1p(total / Math.max(1, c)));
+	// A term that matched most candidate lines distinguishes nothing. Lines
+	// whose only matches are such terms are dropped, so "ok cool today" over a
+	// pile of logs that all say "today" injects nothing (name hits are kept:
+	// the person titled that file for this lookup).
+	// Only relative: with a single term, or when every term is equally common,
+	// the query means exactly what it says and all hits stand. A term is
+	// uninformative only when it matched most candidates AND some other term
+	// in the same query did not.
+	const anyRare = termLineCounts.some(c => c / total < SEARCH_SIGNAL_MAX_SHARE);
+	const informative = termLineCounts.map(c => terms.length === 1 || total < SEARCH_SIGNAL_MIN_CANDIDATES || !anyRare || c / total < SEARCH_SIGNAL_MAX_SHARE);
+	// Lines of a name-matched file start at the value of one rare term.
+	const nameFloor = Math.max(...weights, 0);
+	const scored = candidates.flatMap(h => {
+		let score = 0;
+		let signal = h.nameHit;
+		for (let i = 0; i < weights.length; i++) {
+			if (!(h.mask & (1 << i))) continue;
+			score += weights[i];
+			if (informative[i]) signal = true;
 		}
-	}
-
+		if (!signal) return [];
+		if (h.nameHit) score = score * 2 + nameFloor;
+		return [{ ...h, score }];
+	});
+	// Rank: weighted score, then file order, then line number.
+	scored.sort((a, b) => b.score - a.score || a.order - b.order || a.line - b.line);
+	const lineResults = scored.slice(0, maxResults).map(({ file, line, text }) => ({ file, line, text }));
 	return { fileMatches, lineResults };
 }
 
