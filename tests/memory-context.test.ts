@@ -71,6 +71,14 @@ describe("buildMemorySnapshot", () => {
 		assert.ok(result.includes("I am a helpful assistant"));
 	});
 
+	it("skips context files outside the memory directory", () => {
+		const config = makeConfig(tmpDir, { contextFiles: ["../outside.md"] });
+		ensureDirs(config);
+		writeFile(`${tmpDir}/outside.md`, "outside memory");
+		const result = buildMemorySnapshot(config);
+		assert.ok(!result.includes("outside memory"));
+	});
+
 	it("skips missing context files", () => {
 		const config = makeConfig(tmpDir, { contextFiles: ["MISSING.md"] });
 		ensureDirs(config);

@@ -1,7 +1,7 @@
 {
   "name": "@askjo/pi-mem",
-  "version": "2.0.1",
-  "description": "Pi coding agent extension for plain-Markdown memory system — long-term memory, daily logs, and scratchpad checklist",
+  "version": "2.0.2",
+  "description": "Pi coding agent extension for plain-Markdown memory system -- long-term memory, daily logs, and scratchpad action queue",
   "main": "index.ts",
   "type": "module",
   "keywords": [
@@ -21,17 +21,17 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jo-inc/pi-mem.git"
+    "url": "https://github.com/clawdia-lobster/pi-mem.git"
   },
   "bugs": {
-    "url": "https://github.com/jo-inc/pi-mem/issues"
+    "url": "https://github.com/clawdia-lobster/pi-mem/issues"
   },
-  "homepage": "https://github.com/jo-inc/pi-mem#readme",
+  "homepage": "https://github.com/clawdia-lobster/pi-mem#readme",
   "pi": {
     "extensions": [
       "./index.ts"
     ],
-    "image": "https://raw.githubusercontent.com/jo-inc/pi-mem/main/logo.png"
+    "image": "https://raw.githubusercontent.com/clawdia-lobster/pi-mem/main/logo.png"
   },
   "publishConfig": {
     "access": "public"

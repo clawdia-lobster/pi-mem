@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { todayStr, yesterdayStr, nowTimestamp, shortSessionId, dailyPath } from "../lib.ts";
+import { todayStr, yesterdayStr, nowTimestamp, shortSessionId, dailyPath, isDailyDate } from "../lib.ts";
 
 describe("todayStr", () => {
 	it("returns YYYY-MM-DD format", () => {
@@ -80,5 +80,11 @@ describe("dailyPath", () => {
 	it("handles trailing slash in dir", () => {
 		const result = dailyPath("/mem/daily/", "2026-01-01");
 		assert.ok(result.endsWith("2026-01-01.md"));
+	});
+
+	it("validates calendar dates and rejects impossible paths", () => {
+		assert.ok(isDailyDate("2024-02-29"));
+		assert.ok(!isDailyDate("2025-02-29"));
+		assert.throws(() => dailyPath("/mem/daily", "2026-02-30"), /Invalid daily log date/);
 	});
 });

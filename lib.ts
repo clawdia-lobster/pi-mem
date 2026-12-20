@@ -97,6 +97,15 @@ export function resolveAgentDir(
 	return env.PI_CODING_AGENT_DIR ?? path.join(resolveHomeDir(env, fallbackHome), ".pi", "agent");
 }
 
+function filterMemoryPaths(memoryDir: string, values: string[], kind: string): string[] {
+	return values.filter((value) => {
+		if (value.length === 0) return false;
+		if (safeResolvePath(memoryDir, value)) return true;
+		console.warn(`Ignoring ${kind} outside memory directory: ${value}`);
+		return false;
+	});
+}
+
 export function buildConfig(env: Record<string, string | undefined> = process.env): MemoryConfig {
 	const memoryDir = env.PI_MEMORY_DIR ?? path.join(resolveAgentDir(env), "memory");
 
@@ -104,8 +113,8 @@ export function buildConfig(env: Record<string, string | undefined> = process.en
 	const fileConfig = loadConfigFile(memoryDir);
 
 	const dailyDir = env.PI_DAILY_DIR ?? fileConfig.dailyDir ?? path.join(memoryDir, "daily");
-	const contextFiles = parseCommaSeparated(env.PI_CONTEXT_FILES) ?? fileConfig.contextFiles ?? [];
-	const searchDirs = parseCommaSeparated(env.PI_SEARCH_DIRS) ?? fileConfig.searchDirs ?? [];
+	const contextFiles = filterMemoryPaths(memoryDir, parseCommaSeparated(env.PI_CONTEXT_FILES) ?? fileConfig.contextFiles ?? [], "context file");
+	const searchDirs = filterMemoryPaths(memoryDir, parseCommaSeparated(env.PI_SEARCH_DIRS) ?? fileConfig.searchDirs ?? [], "search directory");
 	const autocommit = env.PI_AUTOCOMMIT !== undefined
 		? (env.PI_AUTOCOMMIT === "1" || env.PI_AUTOCOMMIT === "true")
 		: (fileConfig.autocommit ?? false);
@@ -192,7 +201,16 @@ export function readFileSafe(filePath: string): string | null {
 	}
 }
 
+export function isDailyDate(value: string): boolean {
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+	const [year, month, day] = value.split("-").map(Number);
+	const date = new Date(0);
+	date.setUTCFullYear(year, month - 1, day);
+	return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 export function dailyPath(dailyDir: string, date: string): string {
+	if (!isDailyDate(date)) throw new Error(`Invalid daily log date: ${date}; expected YYYY-MM-DD`);
 	return path.join(dailyDir, `${date}.md`);
 }
 
@@ -205,9 +223,12 @@ export function writeFileAtomic(filePath: string, data: string): void {
 
 /** Validate and normalize a relative file path within the memory directory. Returns null if path escapes memoryDir. */
 export function safeResolvePath(memoryDir: string, filename: string): { resolved: string; normalized: string } | null {
-	const normalized = path.normalize(filename).replace(/^\/+/, "");
-	if (normalized.startsWith("..") || path.isAbsolute(filename)) return null;
-	return { resolved: path.join(memoryDir, normalized), normalized };
+	if (path.isAbsolute(filename)) return null;
+	const root = path.resolve(memoryDir);
+	const resolved = path.resolve(root, filename);
+	const normalized = path.relative(root, resolved);
+	if (normalized === ".." || normalized.startsWith(`..${path.sep}`) || path.isAbsolute(normalized)) return null;
+	return { resolved, normalized: normalized || "." };
 }
 
 export interface MemoryReadResult {
@@ -310,8 +331,9 @@ export function buildMemorySnapshot(config: MemoryConfig): string {
 	const sections: string[] = [];
 
 	for (const fileName of config.contextFiles) {
-		const filePath = path.join(config.memoryDir, fileName);
-		const content = readFileSafe(filePath);
+		const resolved = safeResolvePath(config.memoryDir, fileName);
+		if (!resolved) continue;
+		const content = readFileSafe(resolved.resolved);
 		if (content?.trim()) {
 			sections.push(`## ${fileName}\n\n${content.trim()}`);
 		}

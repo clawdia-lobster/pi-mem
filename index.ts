@@ -6,13 +6,13 @@
  *
  * Layout (under ~/.pi/agent/memory/):
  *   MEMORY.md              -- curated long-term memory (decisions, preferences, durable facts)
- *   SCRATCHPAD.md           -- checklist of things to keep in mind / fix later
+ *   SCRATCHPAD.md           -- action queue of unresolved items you own
  *   daily/YYYY-MM-DD.md    -- daily append-only log
  *
  * Tools:
  *   memory_write  -- write to MEMORY.md, a daily log, or notes/
  *   memory_read   -- read any memory file or list daily logs
- *   scratchpad    -- add/check/uncheck/clear items on the scratchpad checklist
+ *   scratchpad    -- manage the action queue of unresolved items you own
  *
  * Context injection (config.contextMode, default "system-lean"):
  *   - system-lean: two stable cached prompt sections, one for condensed
@@ -56,6 +56,8 @@ import {
 	shortSessionId,
 	readFileSafe,
 	dailyPath,
+	isDailyDate,
+	safeResolvePath,
 	ensureDirs,
 	parseScratchpad,
 	serializeScratchpad,
@@ -195,7 +197,7 @@ async function showDashboard(ctx: any) {
 const MEMORY_RULES = [
 	"- Decisions, preferences, and durable facts -> MEMORY.md",
 	"- Day-to-day notes and running context -> daily/<YYYY-MM-DD>.md",
-	"- Things to fix later or keep in mind -> scratchpad tool",
+	"- Unresolved action items you own, each with a clear next step -> scratchpad tool. Facts, preferences and records go in the memory files above, not the pad.",
 	"- Scratchpad is NOT auto-loaded. Use memory_read(target='scratchpad') to fetch it when needed.",
 	'- If someone says "remember this," write it immediately.',
 	"",
@@ -244,7 +246,9 @@ function buildMemorySection(): string {
 function buildContextFilesSection(): string {
 	const sections: string[] = [];
 	for (const fileName of config.contextFiles) {
-		const content = readFileSafe(path.join(config.memoryDir, fileName));
+		const resolved = safeResolvePath(config.memoryDir, fileName);
+		if (!resolved) continue;
+		const content = readFileSafe(resolved.resolved);
 		if (!content?.trim()) continue;
 		sections.push(`## ${fileName}\n\n${content.trim()}`);
 	}
@@ -459,7 +463,7 @@ export default function (pi: ExtensionAPI) {
 		name: "scratchpad",
 		label: "Scratchpad",
 		description: [
-			"Manage a checklist of things to fix later or keep in mind. Actions:",
+			"Manage the action queue of unresolved items to fix later. Actions:",
 			"- 'add': Add a new unchecked item (- [ ] text)",
 			"- 'done': Mark an item as done (- [x] text). Match by substring.",
 			"- 'undo': Uncheck a done item back to open. Match by substring.",
@@ -620,6 +624,9 @@ export default function (pi: ExtensionAPI) {
 
 			if (target === "daily") {
 				const d = date ?? todayStr(config.timezone);
+				if (!isDailyDate(d)) {
+					return { content: [{ type: "text", text: `Invalid date: ${d}. Expected YYYY-MM-DD.` }], details: {} };
+				}
 				const filePath = dailyPath(config.dailyDir, d);
 				const content = readFileSafe(filePath);
 				if (!content) {

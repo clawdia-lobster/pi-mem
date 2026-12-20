@@ -1,7 +1,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
   <a href="https://www.npmjs.com/package/@askjo/pi-mem"><img src="https://img.shields.io/npm/v/@askjo/pi-mem" alt="npm version" /></a>
-  <a href="https://github.com/jo-inc/pi-mem/stargazers"><img src="https://img.shields.io/github/stars/jo-inc/pi-mem" alt="GitHub stars" /></a>
+  <a href="https://github.com/clawdia-lobster/pi-mem/stargazers"><img src="https://img.shields.io/github/stars/clawdia-lobster/pi-mem" alt="GitHub stars" /></a>
 </p>
 <p align="center">
   <picture>
@@ -25,7 +25,7 @@ Memory files live under `~/.pi/agent/memory/` (override with `PI_MEMORY_DIR`):
 | Path | Purpose |
 |------|---------|
 | `MEMORY.md` | Curated long-term memory (decisions, preferences, durable facts) |
-| `SCRATCHPAD.md` | Checklist of things to keep in mind / fix later |
+| `SCRATCHPAD.md` | Action queue of unresolved items you own, each with a clear next step |
 | `daily/YYYY-MM-DD.md` | Daily append-only log (today and yesterday reach the model per the context mode below) |
 | `notes/*.md` | LLM-created files (lessons, self-review, reference material, etc.) |
 
@@ -38,7 +38,7 @@ Identity and behavioural files (e.g. `SOUL.md`, `AGENTS.md`, `HEARTBEAT.md`) can
 | `memory_write` | Write to `long_term` (MEMORY.md), `daily` (today's log), or `note` (notes/filename). Supports `append` and `overwrite` modes. |
 | `memory_read` | Read MEMORY.md (`long_term`), SCRATCHPAD.md (`scratchpad`), daily logs (`daily`), notes (`note`), any root file (`file`), or list everything (`list`). |
 | `memory_search` | Search across all files: filenames and content. Case-insensitive, whole-word and stem-tolerant (`show` matches `shows` and `showed`, never `no` inside `know`). Stopwords are dropped when the query has a content word. One-character and punctuation-only queries (e.g. `3`, `R`, `c++`) return nothing: every query word needs at least two letters or digits. Results are ranked by how rare each query word is in the archive, so one distinctive word outranks several common ones; a file whose name matches ranks above content-only hits. The scan is bounded in files, lines and query terms, so it stays fast on large archives. |
-| `scratchpad` | Manage a checklist: `add`, `done`, `undo`, `clear_done`, `list`. |
+| `scratchpad` | Manage the action queue: `add`, `done`, `undo`, `clear_done`, `list`. |
 
 ## Context Injection
 
@@ -142,9 +142,14 @@ items. Collapsed state shows the count; expanded state lists the items.
 
 ## Installation
 
+This is the `clawdia-lobster` fork. Install it with:
+
 ```bash
-pi install git:github.com/jo-inc/pi-mem
+pi install git:github.com/clawdia-lobster/pi-mem
 ```
+
+The `@askjo/pi-mem` npm name and `jo-inc` author attribution identify the upstream
+project; this fork is distributed from Git.
 
 The extension targets the `@earendil-works/pi-coding-agent` runtime, declared as a
 peer dependency alongside the `@mariozechner/*` packages it imports types and

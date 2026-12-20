@@ -158,9 +158,42 @@ describe("buildConfig", () => {
 		assert.strictEqual(resolveAgentDir({}, "/fallback/home"), "/fallback/home/.pi/agent");
 	});
 
+	it("filters paths from .pi-mem.json", () => {
+		const memDir = makeTempDir();
+		writeFile(path.join(memDir, ".pi-mem.json"), JSON.stringify({
+			contextFiles: ["SOUL.md", "../outside.md"],
+			searchDirs: ["catchup", "../../outside"],
+		}));
+		const config = buildConfig({ HOME: "/home/x", PI_MEMORY_DIR: memDir });
+		assert.deepStrictEqual(config.contextFiles, ["SOUL.md"]);
+		assert.deepStrictEqual(config.searchDirs, ["catchup"]);
+		cleanup(memDir);
+	});
+
 	it("respects PI_CODING_AGENT_DIR for memory", () => {
 		const env = { HOME: "/home/x", PI_CODING_AGENT_DIR: "/custom/agent" };
 		assert.strictEqual(buildConfig(env).memoryDir, "/custom/agent/memory");
+	});
+
+	it("ignores configured paths outside the memory directory", () => {
+		const memDir = makeTempDir();
+		const warnings: string[] = [];
+		const originalWarn = console.warn;
+		console.warn = (message: unknown) => warnings.push(String(message));
+		try {
+			const config = buildConfig({
+				HOME: "/home/x",
+				PI_MEMORY_DIR: memDir,
+				PI_CONTEXT_FILES: "SOUL.md,../outside.md",
+				PI_SEARCH_DIRS: "catchup,../../outside",
+			});
+			assert.deepStrictEqual(config.contextFiles, ["SOUL.md"]);
+			assert.deepStrictEqual(config.searchDirs, ["catchup"]);
+			assert.strictEqual(warnings.length, 2);
+		} finally {
+			console.warn = originalWarn;
+			cleanup(memDir);
+		}
 	});
 });
 

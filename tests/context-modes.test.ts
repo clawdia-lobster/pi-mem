@@ -90,6 +90,8 @@ describe("context mode: system-lean (default)", () => {
 		const section = event.systemPromptOptions.sections.pi_mem_memory;
 		assert.ok(typeof section === "string" && section.includes("Northwind Labs"), "durable memory in the section");
 		assert.ok(section.includes("- Decisions, preferences, and durable facts -> MEMORY.md"), "house rules present");
+		assert.ok(section.includes("Unresolved action items you own"));
+		assert.ok(!section.includes("things to fix later or keep in mind"));
 		assert.ok(section.includes("Scratchpad is NOT auto-loaded. Use memory_read(target='scratchpad') to fetch it when needed."));
 		assert.ok(section.includes("### Daily Log Rule"), "Daily Log Rule carried into the section");
 		assert.ok(section.includes("memory_read(target='daily')"), "directive names the on-demand daily read");

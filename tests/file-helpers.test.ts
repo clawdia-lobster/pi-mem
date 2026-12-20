@@ -117,6 +117,12 @@ describe("safeResolvePath", () => {
 		assert.strictEqual(safeResolvePath("/mem", "/etc/passwd"), null);
 	});
 
+	it("allows a safe name that begins with two dots", () => {
+		const result = safeResolvePath("/mem", "..foo/bar.md");
+		assert.ok(result);
+		assert.strictEqual(result.normalized, "..foo/bar.md");
+	});
+
 	it("allows paths that resolve within memoryDir after normalization", () => {
 		const result = safeResolvePath("/mem", "catchup/2026/../2026/file.md");
 		assert.ok(result);
